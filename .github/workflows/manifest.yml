@@ -1,0 +1,21 @@
+name: Swift package manifest
+on:
+  push:
+    branches: [provenance]
+    paths: ['Package.swift', 'Package.resolved', '.github/workflows/manifest.yml']
+  pull_request:
+    paths: ['Package.swift', 'Package.resolved', '.github/workflows/manifest.yml']
+permissions:
+  contents: read
+jobs:
+  manifest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check exact package versions against the lockfile
+        run: |
+          swift package dump-package > "$RUNNER_TEMP/manifest.json"
+          jq -e --slurpfile lock Package.resolved '
+            [.dependencies[].sourceControl[]? | select(.requirement.exact) | {identity, version: .requirement.exact[0]}]
+            - [$lock[0].pins[] | {identity, version: .state.version}] | length == 0
+          ' "$RUNNER_TEMP/manifest.json"
