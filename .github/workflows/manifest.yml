@@ -12,10 +12,21 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Check exact package versions against the lockfile
+      - name: Check package requirements against the lockfile
         run: |
           swift package dump-package > "$RUNNER_TEMP/manifest.json"
           jq -e --slurpfile lock Package.resolved '
-            [.dependencies[].sourceControl[]? | select(.requirement.exact) | {identity, version: .requirement.exact[0]}]
-            - [$lock[0].pins[] | {identity, version: .state.version}] | length == 0
+            def release_version: split(".") | map(tonumber);
+
+            (
+              [.dependencies[].sourceControl[]? | select(.requirement.exact) | {identity, version: .requirement.exact[0]}]
+              - [$lock[0].pins[] | {identity, version: .state.version}] | length == 0
+            )
+            and
+            (
+              first(.dependencies[].sourceControl[]? | select(.identity == "pvlogging") | .requirement.range[]) as $range
+              | first($lock[0].pins[] | select(.identity == "pvlogging") | .state.version | release_version) as $pin
+              | $pin >= ($range.lowerBound | release_version)
+                and $pin < ($range.upperBound | release_version)
+            )
           ' "$RUNNER_TEMP/manifest.json"
