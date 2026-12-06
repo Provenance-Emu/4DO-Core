@@ -1,6 +1,7 @@
 // swift-tools-version:6.0
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
+import Foundation
 import PackageDescription
 
 enum Sources {
@@ -30,7 +31,74 @@ enum Sources {
     ]
 }
 
-let package = Package(
+// MARK: - Engine
+
+// The FreeDO engine (libfreedo + libcue, no Provenance modules) ships as a
+// static XCFramework on this repository's GitHub releases, so app builds link
+// it instead of compiling it. Release archives are built from these targets:
+//   PV_4DO_BUILD_ENGINE=1  manifest exposes only the engine (Scripts/build_engine.sh)
+//   PV_4DO_USE_BINARY=release (default once a release is pinned) | 1 (local
+//   build/engine archive) | 0 (compile the engine from source)
+// In binary mode libfreedo and libcue keep their headers and Clang modules but
+// compile only a stub; their object code comes from FreeDOEngine.
+let environment = ProcessInfo.processInfo.environment
+let engineOnly = environment["PV_4DO_BUILD_ENGINE"] == "1"
+let engineRelease: (tag: String, checksum: String)? = nil
+let engineMode = environment["PV_4DO_USE_BINARY"] ?? (engineRelease == nil ? "0" : "release")
+
+let binaryEngine: Target?
+switch (engineOnly ? "0" : engineMode, engineRelease) {
+case ("release", let release?):
+    binaryEngine = .binaryTarget(
+        name: "FreeDOEngine",
+        url: "https://github.com/Provenance-Emu/4DO-Core/releases/download/\(release.tag)/FreeDOEngine.xcframework.zip",
+        checksum: release.checksum)
+case ("1", _):
+    binaryEngine = .binaryTarget(name: "FreeDOEngine", path: "build/engine/FreeDOEngine.xcframework")
+default:
+    binaryEngine = nil
+}
+let engineBinaryDependency: [Target.Dependency] = binaryEngine.map { [.target(name: $0.name)] } ?? []
+
+@MainActor func engineSources(_ sources: [String], stub: String) -> [String] {
+    binaryEngine == nil ? sources : [stub]
+}
+
+let freedoTarget = Target.target(
+    name: "libfreedo",
+    dependencies: ["libcue"] + engineBinaryDependency,
+    sources: engineSources(Sources.libfreedo.map { "libfreedo/\($0)" }, stub: "libfreedo/engine_link.c"),
+    packageAccess: true,
+    cSettings: [
+        .unsafeFlags(["-fmodules", "-fcxx-modules"]),
+        .define("INLINE", to: "inline"),
+        .define("USE_STRUCTS", to: "1"),
+        .define("__LIBRETRO__", to: "1"),
+        .define("HAVE_COCOATOUCH", to: "1"),
+        .define("__GCCUNIX__", to: "1"),
+        .define("__fastcall", to: "", .when(platforms: [.iOS, .tvOS, .visionOS])), // Not supported on iOS
+        .define("__fastcall__", to: "", .when(platforms: [.iOS, .tvOS, .visionOS])), // Not supported on iOS
+        .headerSearchPath("virtualjaguar-libretro/src"),
+        .headerSearchPath("src"),
+        .headerSearchPath("libretro-common/include")
+    ]
+)
+
+let cueTarget = 
+Target.target(
+    name: "libcue",
+    sources: engineSources(Sources.libcue.map { "libcue-1.4.0/src/libcue/\($0)" }, stub: "engine_link.c"),
+    packageAccess: false,
+    cSettings: [
+        .define("__fastcall", to: "", .when(platforms: [.iOS, .tvOS, .visionOS])), // Not supported on iOS
+        .headerSearchPath("./include"),
+        .headerSearchPath("./libcue-1.4.0/src/libcue"),
+        .headerSearchPath("./libcue-1.4.0/"),
+    ]
+)
+
+// Only one Package may be created: SwiftPM serializes the instance it sees.
+@MainActor func appPackage() -> Package { Package(
     name: "PVCore4DO",
     defaultLocalization: "en",
     platforms: [
@@ -73,7 +141,7 @@ let package = Package(
         .package(url: "https://github.com/OlehKulykov/PLzmaSDK.git",
                  revision: "1.2.5"),
     ],
-    targets: [
+    targets: (binaryEngine.map { [$0] } ?? []) + [
         
         // MARK: --------- PVFreeDO Core ---------- //
 
@@ -157,41 +225,8 @@ let package = Package(
             ]
         ),
 
-        // MARK: --------- libfreedo ---------- //
-
-        .target(
-            name: "libfreedo",
-            dependencies: ["libcue"],
-            sources: Sources.libfreedo.map { "libfreedo/\($0)" },
-            packageAccess: true,
-            cSettings: [
-                .unsafeFlags(["-fmodules", "-fcxx-modules"]),
-                .define("INLINE", to: "inline"),
-                .define("USE_STRUCTS", to: "1"),
-                .define("__LIBRETRO__", to: "1"),
-                .define("HAVE_COCOATOUCH", to: "1"),
-                .define("__GCCUNIX__", to: "1"),
-                .define("__fastcall", to: "", .when(platforms: [.iOS, .tvOS, .visionOS])), // Not supported on iOS
-                .define("__fastcall__", to: "", .when(platforms: [.iOS, .tvOS, .visionOS])), // Not supported on iOS
-                .headerSearchPath("virtualjaguar-libretro/src"),
-                .headerSearchPath("src"),
-                .headerSearchPath("libretro-common/include")
-            ]
-        ),
-
-        // MARK: --------- libfreedo > libcue ---------- //
-
-        .target(
-            name: "libcue",
-            sources: Sources.libcue.map { "libcue-1.4.0/src/libcue/\($0)" },
-            packageAccess: false,
-            cSettings: [
-                .define("__fastcall", to: "", .when(platforms: [.iOS, .tvOS, .visionOS])), // Not supported on iOS
-                .headerSearchPath("./include"),
-                .headerSearchPath("./libcue-1.4.0/src/libcue"),
-                .headerSearchPath("./libcue-1.4.0/"),
-            ]
-        ),
+        freedoTarget,
+        cueTarget,
         // MARK: --------- libchdr (CHD) — vendored copy; target names prefixed so they do not clash with Mednafen’s `libchdr` / `zstd` in the workspace graph ---------- //
         .target(
             name: "PV4DO_libchdr",
@@ -261,4 +296,15 @@ let package = Package(
     swiftLanguageModes: [.v5, .v6],
     cLanguageStandard: .gnu17,
     cxxLanguageStandard: .gnucxx20
-)
+) }
+
+@MainActor func enginePackage() -> Package { Package(
+    name: "FreeDOEngine",
+    platforms: [.iOS(.v17), .tvOS(.v17)],
+    products: [.library(name: "FreeDOEngine", type: .static, targets: [freedoTarget.name, cueTarget.name])],
+    targets: [freedoTarget, cueTarget],
+    cLanguageStandard: .gnu17,
+    cxxLanguageStandard: .gnucxx20
+) }
+
+let package = engineOnly ? enginePackage() : appPackage()
