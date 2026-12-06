@@ -17,8 +17,11 @@ permissions:
   contents: read
 jobs:
   build:
-    # The Studio listener when the org sets MACOS_RUNNER_LABELS, else GitHub's Mac runner.
-    runs-on: ${{ vars.MACOS_RUNNER_LABELS != '' && fromJSON(vars.MACOS_RUNNER_LABELS) || 'xcode-27' }}
+    # The Studio listener when the org sets MACOS_RUNNER_LABELS, else GitHub's Mac
+    # runner. Fork pull requests never reach the persistent Studio host.
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+          && vars.MACOS_RUNNER_LABELS != '' && fromJSON(vars.MACOS_RUNNER_LABELS) || 'xcode-27' }}
     steps:
       - name: Record compiler and SDK versions
         run: |
