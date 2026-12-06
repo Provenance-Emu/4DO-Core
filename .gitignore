@@ -18,3 +18,4 @@ profile
 *.moved-aside
 icon?
 /build
+build/
