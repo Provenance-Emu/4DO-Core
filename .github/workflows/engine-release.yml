@@ -1,7 +1,16 @@
 name: Release FreeDO engine
+# A merge that changes the engine releases it as the next patch version, five minutes
+# after the last merge; a second merge in that time cancels the first and releases
+# both. The release then opens a pull request that points Package.swift at it.
+# Push an engine-MAJOR.MINOR.PATCH tag by hand for a minor or major version.
 on:
   push:
     tags: ['engine-*']
+    branches: [provenance]
+    paths:
+      - 'Sources/libfreedo/**'
+      - 'Sources/libcue/**'
+      - 'Scripts/build_engine.sh'
   workflow_dispatch:
   pull_request:
     paths:
@@ -11,12 +20,28 @@ on:
       - 'Scripts/build_engine.sh'
       - '.github/workflows/engine-release.yml'
 concurrency:
-  group: engine-${{ github.ref }}
+  # Merges get a group each, so the job groups below decide what a newer merge cancels.
+  group: engine-${{ github.event_name == 'push' && github.ref_type == 'branch' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
+  settle:
+    if: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: engine-auto-${{ github.repository }}
+      cancel-in-progress: true
+    steps:
+      - name: Wait for further merges
+        run: sleep 300
   build:
+    needs: settle
+    if: ${{ !cancelled() && (needs.settle.result == 'success' || needs.settle.result == 'skipped') }}
+    # A newer merge takes over a release that is still waiting or building.
+    concurrency:
+      group: engine-${{ github.event_name == 'push' && github.ref_type == 'branch' && format('auto-{0}', github.repository) || format('build-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
     # The Studio listener when the org sets MACOS_RUNNER_LABELS, else GitHub's Mac
     # runner. Fork pull requests never reach the persistent Studio host.
     runs-on: >-
@@ -41,10 +66,15 @@ jobs:
           path: build/engine/FreeDOEngine.xcframework.zip
           if-no-files-found: error
   publish:
-    if: startsWith(github.ref, 'refs/tags/engine-')
+    if: ${{ !cancelled() && needs.build.result == 'success' && github.event_name == 'push' }}
     needs: build
+    # One at a time, and never cancelled once it has started.
+    concurrency:
+      group: engine-publish-${{ github.repository }}
+      cancel-in-progress: false
     permissions:
       contents: write
+      pull-requests: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -55,7 +85,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           archive=FreeDOEngine.xcframework.zip
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            latest=$(git ls-remote --tags --refs origin 'engine-*' | sed 's|.*refs/tags/engine-||' \
+              | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+            IFS=. read -r major minor patch <<<"$latest"
+            tag="engine-$major.$minor.$((patch + 1))"
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
           sha256sum "$archive" > "$archive.sha256"
           {
             printf 'Engine commit: %s\n\nSwiftPM checksum: `%s`\n\n' "$GITHUB_SHA" "$(cut -d' ' -f1 "$archive.sha256")"
@@ -64,4 +104,25 @@ jobs:
             echo '| iOS | 17.0+ | arm64 | arm64 |'
             echo '| tvOS | 17.0+ | arm64 | arm64 |'
           } > release.md
-          gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" --verify-tag --title "$GITHUB_REF_NAME" --notes-file release.md
+          # A tag pushed by hand must exist; a merge's tag is made with the release.
+          [[ "$GITHUB_REF_TYPE" == tag ]] && target=(--verify-tag) || target=(--target "$GITHUB_SHA")
+          gh release create "$tag" "$archive" "$archive.sha256" "${target[@]}" --title "$tag" --notes-file release.md
+      - name: Open a pull request that links the new engine
+        if: ${{ github.ref_type == 'branch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          checksum=$(cut -d' ' -f1 FreeDOEngine.xcframework.zip.sha256)
+          TAG="$TAG" CHECKSUM="$checksum" perl -pi -e '
+            $n += s{^(let engineRelease: \(tag: String, checksum: String\)\? = ).*$}{$1("$ENV{TAG}", "$ENV{CHECKSUM}")};
+            END { $n == 1 or die "expected one engineRelease line, found $n\n" }
+          ' Package.swift
+          branch="engine/$TAG"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git commit -m "build: link the $TAG binary release" Package.swift
+          git push origin "$branch"
+          gh pr create --base "$GITHUB_REF_NAME" --head "$branch" --title "build: link the $TAG binary release" \
+            --body "Points \`Package.swift\` at [$TAG](https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG), built from $GITHUB_SHA."
