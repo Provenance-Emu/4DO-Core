@@ -2,6 +2,8 @@ name: Release FreeDO engine
 # A merge that changes the engine releases it as the next patch version, five minutes
 # after the last merge; a second merge in that time cancels the first and releases
 # both. The release then opens a pull request that points Package.swift at it.
+# Package.swift holds the engine's build settings, so a change to it releases too,
+# unless it only moves the engineRelease pin, as that pull request does.
 # Push an engine-MAJOR.MINOR.PATCH tag by hand for a minor or major version.
 on:
   push:
@@ -11,6 +13,7 @@ on:
       - 'Sources/libfreedo/**'
       - 'Sources/libcue/**'
       - 'Scripts/build_engine.sh'
+      - 'Package.swift'
   workflow_dispatch:
   pull_request:
     paths:
@@ -32,12 +35,33 @@ jobs:
     concurrency:
       group: engine-auto-${{ github.repository }}
       cancel-in-progress: true
+    outputs:
+      release: ${{ steps.changes.outputs.release }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Skip a merge that only moves the engine release pin
+        id: changes
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          release=true
+          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            engine=$(git diff --name-only "$BEFORE" "$GITHUB_SHA" | grep -E '^(Sources/libfreedo/|Sources/libcue/|Scripts/build_engine\.sh$)' || true)
+            settings=$(git diff -U0 "$BEFORE" "$GITHUB_SHA" -- Package.swift | grep -E '^[+-]' \
+              | grep -Ev '^(\+\+\+|---) |^[+-]let engineRelease: ' || true)
+            [[ -n "$engine" || -n "$settings" ]] || release=false
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
       - name: Wait for further merges
+        if: ${{ steps.changes.outputs.release == 'true' }}
         run: sleep 300
   build:
     needs: settle
-    if: ${{ !cancelled() && (needs.settle.result == 'success' || needs.settle.result == 'skipped') }}
+    if: ${{ !cancelled() && (needs.settle.result == 'skipped' || (needs.settle.result == 'success' && needs.settle.outputs.release == 'true')) }}
     # A newer merge takes over a release that is still waiting or building.
     concurrency:
       group: engine-${{ github.event_name == 'push' && github.ref_type == 'branch' && format('auto-{0}', github.repository) || format('build-{0}', github.run_id) }}
